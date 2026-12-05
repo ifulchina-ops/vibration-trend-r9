@@ -1,339 +1,444 @@
 # Vibration trend classifier: log-space active split, Huber shape fits for onset.
-import json as bo,math as S
-def A(cs):
- s=sorted(cs);n=len(s)
- return s[n//2]if n%2 else 0.5*(s[n//2-1]+s[n//2])
-def X(t,v):
- y=[S.log(x)for x in v]
- n=len(y)
- s=sorted(y)
- b2=None;o=0.0
- for i in range(n-1):
-  g=s[i+1]-s[i]
-  b8=(i+1)/n
-  if g>o and 0.03<=b8<=0.65:
-   o=g;b2=0.5*(s[i]+s[i+1])
- if o>1.0:
-  J=[(t[i],y[i])for i in range(n)if y[i]>b2]
+import json, math
+
+def med(xs):
+ s = sorted(xs)
+ n = len(s)
+ return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) * 0.5
+
+def actives(t, v):
+ # log transform, split off a low inactive floor when a wide empty band exists
+ y = [math.log(x) for x in v]
+ n = len(y)
+ srt = sorted(y)
+ cut = None
+ widest = 0.0
+ for i in range(n - 1):
+  gap = srt[i + 1] - srt[i]
+  frac = (i + 1) / n
+  if gap > widest and 0.03 <= frac <= 0.65:
+   widest = gap
+   cut = (srt[i] + srt[i + 1]) * 0.5
+ if widest > 1.0:
+  pts = [(t[i], y[i]) for i in range(n) if y[i] > cut]
  else:
-  J=list(zip(t,y))
- b3=[]
- m=len(J)
+  pts = list(zip(t, y))
+ # drop isolated glitches: far from both neighbours that agree with each other
+ kept = []
+ m = len(pts)
  for i in range(m):
-  if 0<i<m-1:
-   a,b,c=J[i-1][1],J[i][1],J[i+1][1]
-   if abs(b-a)>0.85 and abs(b-c)>0.85 and abs(a-c)<0.45:
+  if 0 < i < m - 1:
+   a, b, c = pts[i - 1][1], pts[i][1], pts[i + 1][1]
+   if abs(b - a) > 0.85 and abs(b - c) > 0.85 and abs(a - c) < 0.45:
     continue
-  b3.append(J[i])
- return b3
-def an(ts,ys):
- n=len(ts)
- if n<3:return 0.0
- E=[]
- step=1 if n<=40 else n//40
- ad=list(range(0,n,step))
- for a in range(len(ad)):
-  for b in range(a+1,len(ad)):
-   cc=ts[ad[b]]-ts[ad[a]]
-   if cc>0:E.append((ys[ad[b]]-ys[ad[a]])/cc)
- return A(E)if E else 0.0
-def cd(u):
- return(u**0.5,u,u**1.5,u*u,u**3,0.5*u if u<0.5 else 0.25+0.75*((u-0.5)/0.5),0.75*(u/0.5)if u<0.5 else 0.75+0.25*((u-0.5)/0.5))
-class bp:
- def __init__(l,ts,ys,sig):
-  l.ts=ts;l.ys=ys;l.n=len(ts);l.sig=sig
-  n=l.n
-  l.w=[1.0]*n
+  kept.append(pts[i])
+ return kept
+
+def slope(ts, ys):
+ # Theil-Sen slope over a strided subsample
+ n = len(ts)
+ if n < 3:
+  return 0.0
+ step = 1 if n <= 40 else n // 40
+ idx = list(range(0, n, step))
+ vals = []
+ for a in range(len(idx)):
+  for b in range(a + 1, len(idx)):
+   dt = ts[idx[b]] - ts[idx[a]]
+   if dt > 0:
+    vals.append((ys[idx[b]] - ys[idx[a]]) / dt)
+ return med(vals) if vals else 0.0
+
+class Fit:
+ def __init__(self, ts, ys, sig):
+  self.ts = ts
+  self.ys = ys
+  self.n = len(ts)
+  self.sig = sig
+  n = self.n
+  # time-spacing weights so dense clusters do not dominate the fit
+  self.wt = []
   for j in range(n):
-   a=ts[j-1]if j>0 else ts[j]
-   b=ts[j+1]if j<n-1 else ts[j]
-   l.w[j]=max(0.2,(b-a)/2)
+   lo = ts[j - 1] if j > 0 else ts[j]
+   hi = ts[j + 1] if j < n - 1 else ts[j]
+   self.wt.append(max(0.2, (hi - lo) * 0.5))
   import bisect
-  l._bisect=bisect
-  E=[]
-  l.pre_med=[0.0]*(n+1)
+  self._bisect = bisect
+  # running medians from both ends for step/spike level estimates
+  acc = []
+  self.pre = [0.0] * (n + 1)
   for i in range(n):
-   bisect.insort(E,ys[i])
-   m=len(E)
-   l.pre_med[i+1]=E[m//2]if m%2 else 0.5*(E[m//2-1]+E[m//2])
-  E=[]
-  l.suf_med=[0.0]*(n+1)
-  for i in range(n-1,-1,-1):
-   bisect.insort(E,ys[i])
-   m=len(E)
-   l.suf_med[i]=E[m//2]if m%2 else 0.5*(E[m//2-1]+E[m//2])
- def ct(l,j,p):
-  r=abs(l.ys[j]-p);d=2*l.sig
-  return l.w[j]*(r*r if r<=d else 2*d*r-d*d)
- def cr(l,bi):
-  ys=l.ys;w=l.w;d=2*l.sig;af=d*d
-  c=0.0
-  for j in range(l.n):
-   r=ys[j]-bi(j)
-   if r<0:r=-r
-   c+=w[j]*(r*r if r<=d else 2*d*r-af)
-  return c
- def rise(l):
-  ts,ys,n=l.ts,l.ys,l.n
-  o=None
-  P=(0.5,1.0,1.5,2.0,3.0)
-  bq=list(range(3,n-4,2))
-  for i in bq:
-   T=ts[-1]-ts[i]
-   if T<8 or ts[i-1]-ts[0]<6:continue
+   bisect.insort(acc, ys[i])
+   m = len(acc)
+   self.pre[i + 1] = acc[m // 2] if m % 2 else (acc[m // 2 - 1] + acc[m // 2]) * 0.5
+  acc = []
+  self.suf = [0.0] * (n + 1)
+  for i in range(n - 1, -1, -1):
+   bisect.insort(acc, ys[i])
+   m = len(acc)
+   self.suf[i] = acc[m // 2] if m % 2 else (acc[m // 2 - 1] + acc[m // 2]) * 0.5
+
+ def rise(self):
+  ts, ys, n = self.ts, self.ys, self.n
+  d = 2 * self.sig
+  dd = d * d
+  wt = self.wt
+  pw = (0.5, 1.0, 1.5, 2.0, 3.0)
+  best = None
+  grid = list(range(3, n - 4, 2))
+  for i in grid:
+   span = ts[-1] - ts[i]
+   if span < 8 or ts[i - 1] - ts[0] < 6:
+    continue
    for s in range(7):
-    ag=Z=ax=ao=ap=0.0
-    br=[]
+    sw = sg = sy = sgg = sgy = 0.0
+    gs = []
     for j in range(n):
-     u=(ts[j]-ts[i])/T
-     if u<0:u=0.0
-     if s<5:g=u**P[s]
-     elif s==5:g=0.5*u if u<0.5 else 0.25+0.75*((u-0.5)/0.5)
-     else:g=0.75*(u/0.5)if u<0.5 else 0.75+0.25*((u-0.5)/0.5)
-     br.append(g)
-     aa=l.w[j]
-     ag+=aa;Z+=aa*g;ax+=aa*ys[j];ao+=aa*g*g;ap+=aa*g*ys[j]
-    aq=ag*ao-Z*Z
-    if aq<=1e-12:continue
-    R=(ag*ap-Z*ax)/aq;c=(ax-R*Z)/ag
-    if R<0.1:continue
-    z=0.0
-    d=2*l.sig;af=d*d
-    for j in range(n):
-     r=ys[j]-c-R*br[j]
-     if r<0:r=-r
-     z+=l.w[j]*(r*r if r<=d else 2*d*r-af)
-    if o is None or z<o[0]:o=(z,i)
-  if o is not None:
-   ce=o[1]
-   for i in(ce-1,ce+1):
-    if i<3 or i>=n-4 or i in bq:continue
-    T=ts[-1]-ts[i]
-    if T<8 or ts[i-1]-ts[0]<6:continue
-    for s in range(7):
-     ag=Z=ax=ao=ap=0.0
-     br=[]
-     for j in range(n):
-      u=(ts[j]-ts[i])/T
-      if u<0:u=0.0
-      if s<5:g=u**P[s]
-      elif s==5:g=0.5*u if u<0.5 else 0.25+0.75*((u-0.5)/0.5)
-      else:g=0.75*(u/0.5)if u<0.5 else 0.75+0.25*((u-0.5)/0.5)
-      br.append(g)
-      aa=l.w[j]
-      ag+=aa;Z+=aa*g;ax+=aa*ys[j];ao+=aa*g*g;ap+=aa*g*ys[j]
-     aq=ag*ao-Z*Z
-     if aq<=1e-12:continue
-     R=(ag*ap-Z*ax)/aq;c=(ax-R*Z)/ag
-     if R<0.1:continue
-     z=0.0
-     d=2*l.sig;af=d*d
-     for j in range(n):
-      r=ys[j]-c-R*br[j]
-      if r<0:r=-r
-      z+=l.w[j]*(r*r if r<=d else 2*d*r-af)
-     if z<o[0]:o=(z,i)
-  if o is None:return None,None
-  i=o[1]
-  return o[0],0.5*(ts[i-1]+ts[i])
- def step(l):
-  ts,ys,n=l.ts,l.ys,l.n
-  bisect=l._bisect
-  o=None
-  for i in range(3,n-4):
-   if ts[i-1]-ts[0]<6 or ts[-1]-ts[i]<8:continue
-   ay=l.pre_med[i]
-   for cf in(0.0,3.0,7.0,14.0,25.0):
-    az=ts[i]+cf
-    r=bisect.bisect_left(ts,az)
-    if n-r<4:continue
-    cg=l.suf_med[r];e=cg-ay
-    if e<0.08:continue
-    z=0.0
-    d=2*l.sig;af=d*d
-    for j in range(n):
-     if j<i:p=ay
-     elif ts[j]>=az:p=cg
-     else:p=ay+e*(ts[j]-ts[i])/max(1e-9,az-ts[i])
-     r=ys[j]-p
-     if r<0:r=-r
-     z+=l.w[j]*(r*r if r<=d else 2*d*r-af)
-    z+=cf*l.sig*l.sig*8
-    if o is None or z<o[0]:o=(z,i)
-  if o is None:return None,None
-  i=o[1]
-  return o[0],0.5*(ts[i-1]+ts[i])
- def spike(l):
-  ts,ys,n=l.ts,l.ys,l.n
-  bisect=l._bisect
-  o=None
-  for i in range(3,n-6):
-   if ts[i-1]-ts[0]<6:continue
-   ay=l.pre_med[i]
-   by=set()
-   for cu in(0.12,0.25,0.4,0.6):
-    cv=i+max(3,int(cu*(n-i)))
-    for j in(cv,i+3,i+8,i+20):
-     if i+3<=j<n-2:by.add(j)
-   if not by:continue
-   E=[]
-   a8={}
-   for j in range(i+1,n-1):
-    bisect.insort(E,ys[j-1])
-    if j in by:
-     m=len(E)
-     a8[j]=E[m//2]if m%2 else 0.5*(E[m//2-1]+E[m//2])
-   for j in by:
-    a0=a8[j];cw=l.suf_med[j];ch=a0-ay
-    if ch<0.2:continue
-    z=0.0
-    d=2*l.sig;af=d*d
-    for k in range(n):
-     if k<i:p=ay
-     elif k<j:
-      f=min(1.0,(k-i+1)/max(1.0,(j-i)/3));p=ay+ch*f
+     u = (ts[j] - ts[i]) / span
+     if u < 0:
+      u = 0.0
+     if s < 5:
+      g = u ** pw[s]
+     elif s == 5:
+      g = 0.5 * u if u < 0.5 else 0.25 + 0.75 * ((u - 0.5) / 0.5)
      else:
-      f=min(1.0,(k-j+1)/max(1.0,(j-i)/3));p=a0+(cw-a0)*f
-     r=ys[k]-p
-     if r<0:r=-r
-     z+=l.w[k]*(r*r if r<=d else 2*d*r-af)
-    if o is None or z<o[0]:o=(z,i)
-  if o is None:return None,None
-  i=o[1]
-  return o[0],0.5*(ts[i-1]+ts[i])
-def a1(t,v):
- J=X(t,v)
- if len(J)<15:
-  return 'insufficient_data',None
- C=[p[0]for p in J];I=[p[1]for p in J]
- ah=len(J)
- if C[-1]-C[0]<14:
-  return 'insufficient_data',None
- if ah>300:
-  B=300;ts=[];ys=[]
-  for b in range(B):
-   a=b*ah//B;c=(b+1)*ah//B
-   if c>a:ts.append(A(C[a:c]));ys.append(A(I[a:c]))
+      g = 0.75 * (u / 0.5) if u < 0.5 else 0.75 + 0.25 * ((u - 0.5) / 0.5)
+     gs.append(g)
+     w = self.wt[j]
+     sw += w
+     sg += w * g
+     sy += w * ys[j]
+     sgg += w * g * g
+     sgy += w * g * ys[j]
+    det = sw * sgg - sg * sg
+    if det <= 1e-12:
+     continue
+    amp = (sw * sgy - sg * sy) / det
+    base = (sy - amp * sg) / sw
+    if amp < 0.1:
+     continue
+    c = 0.0
+    for j in range(n):
+     r = ys[j] - base - amp * gs[j]
+     if r < 0:
+      r = -r
+     c += wt[j] * (r * r if r <= d else 2 * d * r - dd)
+    if best is None or c < best[0]:
+     best = (c, i)
+  if best is not None:
+   # refine around the coarse winner on the odd offsets
+   ctr = best[1]
+   for i in (ctr - 1, ctr + 1):
+    if i < 3 or i >= n - 4 or i in grid:
+     continue
+    span = ts[-1] - ts[i]
+    if span < 8 or ts[i - 1] - ts[0] < 6:
+     continue
+    for s in range(7):
+     sw = sg = sy = sgg = sgy = 0.0
+     gs = []
+     for j in range(n):
+      u = (ts[j] - ts[i]) / span
+      if u < 0:
+       u = 0.0
+      if s < 5:
+       g = u ** pw[s]
+      elif s == 5:
+       g = 0.5 * u if u < 0.5 else 0.25 + 0.75 * ((u - 0.5) / 0.5)
+      else:
+       g = 0.75 * (u / 0.5) if u < 0.5 else 0.75 + 0.25 * ((u - 0.5) / 0.5)
+      gs.append(g)
+      w = self.wt[j]
+      sw += w
+      sg += w * g
+      sy += w * ys[j]
+      sgg += w * g * g
+      sgy += w * g * ys[j]
+     det = sw * sgg - sg * sg
+     if det <= 1e-12:
+      continue
+     amp = (sw * sgy - sg * sy) / det
+     base = (sy - amp * sg) / sw
+     if amp < 0.1:
+      continue
+     c = 0.0
+     for j in range(n):
+      r = ys[j] - base - amp * gs[j]
+      if r < 0:
+       r = -r
+      c += wt[j] * (r * r if r <= d else 2 * d * r - dd)
+     if c < best[0]:
+      best = (c, i)
+  if best is None:
+   return None, None
+  i = best[1]
+  return best[0], (ts[i - 1] + ts[i]) * 0.5
+
+ def step(self):
+  ts, ys, n = self.ts, self.ys, self.n
+  bisect = self._bisect
+  d = 2 * self.sig
+  dd = d * d
+  wt = self.wt
+  best = None
+  for i in range(3, n - 4):
+   if ts[i - 1] - ts[0] < 6 or ts[-1] - ts[i] < 8:
+    continue
+   lo_level = self.pre[i]
+   for ramp in (0.0, 3.0, 7.0, 14.0, 25.0):
+    t_end = ts[i] + ramp
+    r = bisect.bisect_left(ts, t_end)
+    if n - r < 4:
+     continue
+    hi_level = self.suf[r]
+    rise_amt = hi_level - lo_level
+    if rise_amt < 0.08:
+     continue
+    c = 0.0
+    for j in range(n):
+     if j < i:
+      p = lo_level
+     elif ts[j] >= t_end:
+      p = hi_level
+     else:
+      p = lo_level + rise_amt * (ts[j] - ts[i]) / max(1e-9, t_end - ts[i])
+     r = ys[j] - p
+     if r < 0:
+      r = -r
+     c += wt[j] * (r * r if r <= d else 2 * d * r - dd)
+    c += ramp * self.sig * self.sig * 8
+    if best is None or c < best[0]:
+     best = (c, i)
+  if best is None:
+   return None, None
+  i = best[1]
+  return best[0], (ts[i - 1] + ts[i]) * 0.5
+
+ def spike(self):
+  ts, ys, n = self.ts, self.ys, self.n
+  bisect = self._bisect
+  d = 2 * self.sig
+  dd = d * d
+  wt = self.wt
+  best = None
+  for i in range(3, n - 6):
+   if ts[i - 1] - ts[0] < 6:
+    continue
+   lo_level = self.pre[i]
+   ends = set()
+   for frac in (0.12, 0.25, 0.4, 0.6):
+    e = i + max(3, int(frac * (n - i)))
+    for j in (e, i + 3, i + 8, i + 20):
+     if i + 3 <= j < n - 2:
+      ends.add(j)
+   if not ends:
+    continue
+   # median of the elevated stretch for each candidate end
+   acc = []
+   mid_level = {}
+   for j in range(i + 1, n - 1):
+    bisect.insort(acc, ys[j - 1])
+    if j in ends:
+     mid_level[j] = med(acc)
+   for j in ends:
+    top = mid_level[j]
+    after = self.suf[j]
+    amp = top - lo_level
+    if amp < 0.2:
+     continue
+    c = 0.0
+    width = max(1.0, (j - i) / 3)
+    for k in range(n):
+     if k < i:
+      p = lo_level
+     elif k < j:
+      f = min(1.0, (k - i + 1) / width)
+      p = lo_level + amp * f
+     else:
+      f = min(1.0, (k - j + 1) / width)
+      p = top + (after - top) * f
+     r = ys[k] - p
+     if r < 0:
+      r = -r
+     c += wt[k] * (r * r if r <= d else 2 * d * r - dd)
+    if best is None or c < best[0]:
+     best = (c, i)
+  if best is None:
+   return None, None
+  i = best[1]
+  return best[0], (ts[i - 1] + ts[i]) * 0.5
+
+def classify(t, v):
+ pts = actives(t, v)
+ if len(pts) < 15:
+  return 'insufficient_data', None
+ ct = [p[0] for p in pts]
+ cy = [p[1] for p in pts]
+ na = len(pts)
+ if ct[-1] - ct[0] < 14:
+  return 'insufficient_data', None
+ # bin long series to at most 300 median bins for the model fits
+ if na > 300:
+  ts, ys = [], []
+  for b in range(300):
+   a = b * na // 300
+   z = (b + 1) * na // 300
+   if z > a:
+    ts.append(med(ct[a:z]))
+    ys.append(med(cy[a:z]))
  else:
-  ts,ys=C,I
- n=len(ts)
- N=[A(ys[max(0,i-2):min(n,i+3)])for i in range(n)]
- b4=[abs(ys[i+1]-ys[i])for i in range(n-1)]
- sig=max(0.02,1.4826*A(b4)/S.sqrt(2))if b4 else 0.05
- bs=[abs(N[i+1]-N[i])for i in range(n-1)]
- Q=max(0.015,1.4826*A(bs)/S.sqrt(2))if bs else 0.04
- a9=bp(ts,ys,sig)
- o=None;ci=sum(ys);bt=0.0
- for k in range(1,n):
-  bt+=ys[k-1]
-  if k<6 or n-k<5:continue
-  ai=abs((ci-bt)/(n-k)-bt/k)*S.sqrt(k*(n-k)/n)
-  if o is None or ai>o[0]:o=(ai,k)
- ai,k=o
- pre_med=A(ys[:k]);a2=A(ys[k:])
- e=a2-pre_med
- cx=max(5,n//6)
- ae=A(ys[-cx:])
- b9=max(8,n//3)
- W=an(ts[-b9:],ys[-b9:])
- O=max(N);D=N.index(O)
- ba=Q*S.sqrt(1.0/max(1,k)+1.0/max(1,n-k))*1.5
- U=e>max(0.12,2.5*ba)and ai>2.8*Q
- if U:
-  h=k+(n-k)//2
-  bj=(A(ys[k:h])-pre_med>0.45*e and A(ys[h:])-pre_med>0.45*e and ae-pre_med>0.5*e)
-  if not bj:U=False
- ar=I[:max(6,ah-8)]
- cj=A(ar)
- bu=A([y for y in ar if y>=cj])
- bz=bu+max(0.15,2.5*Q)
- F=[];i=ah-1
- while i>=0 and I[i]>bz:
-  F.append(i);i-=1
- F=F[::-1]
- at=False
- if 2<=len(F)<=5 and i>=5 and C[-1]-0.5*(C[i]+C[F[0]])<7:
-  ab=max(I[:i+1]);aj=A([I[j]for j in F])
-  ck=C[F[0]]-C[i];a3=I[F[0]]>=I[F[-1]]+0.15
-  if ab<aj-0.12 and not(ck>9 and a3):
-   at=True
- if at:
-  ak=F[0]
-  G=False
-  if ak>=15 and C[ak-1]-C[0]>=14:
-   ca=sum(I[:ak]);a4=0.0;Y=None
-   for au in range(1,ak):
-    a4+=I[au-1]
-    if au<6 or ak-au<5:continue
-    g=abs((ca-a4)/(ak-au)-a4/au)*S.sqrt(au*(ak-au)/ak)
-    if Y is None or g>Y[0]:Y=(g,au)
-   cy,cl=Y
-   cm=A(I[cl:ak])-A(I[:cl])
-   G=cm>max(0.13,3.0*ba)and cy>3.2*Q
-  if not G:
-   return 'insufficient_data',None
- if D>=6 and D<n-3:
-  bb=A(N[:max(6,n//4)])
-  b0=bb+0.6*max(O-bb,0.01)
-  bk=D
-  while bk>0 and N[bk-1]>b0:bk-=1
-  bv=ys[:bk]if bk>=6 else ys[:D]
-  ac=A(bv)
-  bc=[y for y in bv if y>=ac]
-  q=A(bc)if bc else ac
-  K=O-q
-  bd=q+0.3*max(K,0.01)
-  av=D
-  while av>bk and N[av-1]>bd:av-=1
-  a5=D
-  while a5<n-1 and N[a5+1]>bd:a5+=1
-  a6=ts[a5]-ts[av];bw=a5-av+1
-  V=q+0.5*max(K,0.01)
-  aw=any(N[j]<V and N[min(j+1,n-1)]<V and N[min(j+2,n-1)]<V for j in range(a5,n))
-  a7=A(N[av:a5+1]);bl=a7-q
-  bm=(ae-q)/max(bl,0.01)
-  b1=q+0.45*max(K,0.01)
-  be=D
-  while be<n-1 and N[be+1]>b1:be+=1
-  al=be<n-max(3,n//10)
-  if K>0.25 and a6>=2.5 and bw>=3 and aw and bm<0.65 and al:
-   M,L=a9.spike()
-   bf,_=a9.step()
-   if M is not None and(bf is None or M<bf):
-    b5=q+max(0.15*K,1.2*sig)
-    for j in range(max(1,av-12),av+3):
-     if N[j]>b5 and A(N[j:min(n,j+5)])>b5:
-      L=0.5*(ts[j-1]+ts[j]);break
-    b6=min(range(ah),key=lambda j:abs(C[j]-L))
-    if ah-b6>=7 and C[-1]-C[b6]>=7:
-     return 'spike_recovery',L
- if U:
-  am=W*max(1.0,ts[-1]-ts[-b9])
-  M,L=a9.step()
-  bg,bx=a9.rise()
-  bn=(bg is not None and M is not None and bg<M-0.02*M and W>0.0012 and am>0.06)
-  if bn:
-   H=bx;bh='sustained_rise'
+  ts, ys = ct, cy
+ n = len(ts)
+ sm = [med(ys[max(0, i - 2):min(n, i + 3)]) for i in range(n)]
+ dif = [abs(ys[i + 1] - ys[i]) for i in range(n - 1)]
+ sig = max(0.02, 1.4826 * med(dif) / math.sqrt(2)) if dif else 0.05
+ sdif = [abs(sm[i + 1] - sm[i]) for i in range(n - 1)]
+ q = max(0.015, 1.4826 * med(sdif) / math.sqrt(2)) if sdif else 0.04
+ fit = Fit(ts, ys, sig)
+ # strongest mean-shift split (change-point scan)
+ total = sum(ys)
+ run = 0.0
+ scan = None
+ for k in range(1, n):
+  run += ys[k - 1]
+  if k < 6 or n - k < 5:
+   continue
+  stat = abs((total - run) / (n - k) - run / k) * math.sqrt(k * (n - k) / n)
+  if scan is None or stat > scan[0]:
+   scan = (stat, k)
+ stat, k = scan
+ pre_med = med(ys[:k])
+ eff = med(ys[k:]) - pre_med
+ tail_n = max(5, n // 6)
+ tail_med = med(ys[-tail_n:])
+ w_n = max(8, n // 3)
+ tail_slope = slope(ts[-w_n:], ys[-w_n:])
+ peak = max(sm)
+ pk = sm.index(peak)
+ se = q * math.sqrt(1.0 / max(1, k) + 1.0 / max(1, n - k)) * 1.5
+ changed = eff > max(0.12, 2.5 * se) and stat > 2.8 * q
+ if changed:
+  # persistence: both halves after the split and the tail stay elevated
+  half = k + (n - k) // 2
+  persist = (med(ys[k:half]) - pre_med > 0.45 * eff
+             and med(ys[half:]) - pre_med > 0.45 * eff
+             and tail_med - pre_med > 0.5 * eff)
+  if not persist:
+   changed = False
+ # rule C: a short elevated tail at the very end is not yet judgeable
+ head = cy[:max(6, na - 8)]
+ head_med = med(head)
+ upper = med([y for y in head if y >= head_med]) + max(0.15, 2.5 * q)
+ tail_idx = []
+ i = na - 1
+ while i >= 0 and cy[i] > upper:
+  tail_idx.append(i)
+  i -= 1
+ tail_idx = tail_idx[::-1]
+ rule_c = False
+ if 2 <= len(tail_idx) <= 5 and i >= 5 and ct[-1] - (ct[i] + ct[tail_idx[0]]) * 0.5 < 7:
+  before_max = max(cy[:i + 1])
+  tail_avg = med([cy[j] for j in tail_idx])
+  gap_days = ct[tail_idx[0]] - ct[i]
+  decaying = cy[tail_idx[0]] >= cy[tail_idx[-1]] + 0.15
+  if before_max < tail_avg - 0.12 and not (gap_days > 9 and decaying):
+   rule_c = True
+ if rule_c:
+  # an earlier confirmed change still counts; otherwise insufficient data
+  cut = tail_idx[0]
+  earlier = False
+  if cut >= 15 and ct[cut - 1] - ct[0] >= 14:
+   sub_total = sum(cy[:cut])
+   sub_run = 0.0
+   sub_scan = None
+   for a in range(1, cut):
+    sub_run += cy[a - 1]
+    if a < 6 or cut - a < 5:
+     continue
+    s2 = abs((sub_total - sub_run) / (cut - a) - sub_run / a) * math.sqrt(a * (cut - a) / cut)
+    if sub_scan is None or s2 > sub_scan[0]:
+     sub_scan = (s2, a)
+   s2, a2 = sub_scan
+   sub_eff = med(cy[a2:cut]) - med(cy[:a2])
+   earlier = sub_eff > max(0.13, 3.0 * se) and s2 > 3.2 * q
+  if not earlier:
+   return 'insufficient_data', None
+ # spike pre-check on the smoothed series, confirmed by the trapezoid fit
+ if 6 <= pk < n - 3:
+  base0 = med(sm[:max(6, n // 4)])
+  hi_band = base0 + 0.6 * max(peak - base0, 0.01)
+  left = pk
+  while left > 0 and sm[left - 1] > hi_band:
+   left -= 1
+  pre_vals = ys[:left] if left >= 6 else ys[:pk]
+  pre_med2 = med(pre_vals)
+  upper_vals = [y for y in pre_vals if y >= pre_med2]
+  ref = med(upper_vals) if upper_vals else pre_med2
+  amp = peak - ref
+  lo_band = ref + 0.3 * max(amp, 0.01)
+  start = pk
+  while start > left and sm[start - 1] > lo_band:
+   start -= 1
+  end = pk
+  while end < n - 1 and sm[end + 1] > lo_band:
+   end += 1
+  dur = ts[end] - ts[start]
+  width_pts = end - start + 1
+  mid_band = ref + 0.5 * max(amp, 0.01)
+  recovered = any(sm[j] < mid_band and sm[min(j + 1, n - 1)] < mid_band
+                  and sm[min(j + 2, n - 1)] < mid_band for j in range(end, n))
+  elev = med(sm[start:end + 1]) - ref
+  tail_ratio = (tail_med - ref) / max(elev, 0.01)
+  band45 = ref + 0.45 * max(amp, 0.01)
+  end45 = pk
+  while end45 < n - 1 and sm[end45 + 1] > band45:
+   end45 += 1
+  ends_early = end45 < n - max(3, n // 10)
+  if amp > 0.25 and dur >= 2.5 and width_pts >= 3 and recovered and tail_ratio < 0.65 and ends_early:
+   spike_cost, onset = fit.spike()
+   step_cost, _ = fit.step()
+   if spike_cost is not None and (step_cost is None or spike_cost < step_cost):
+    thresh = ref + max(0.15 * amp, 1.2 * sig)
+    for j in range(max(1, start - 12), start + 3):
+     if sm[j] > thresh and med(sm[j:min(n, j + 5)]) > thresh:
+      onset = (ts[j - 1] + ts[j]) * 0.5
+      break
+    near = min(range(na), key=lambda j: abs(ct[j] - onset))
+    if na - near >= 7 and ct[-1] - ct[near] >= 7:
+     return 'spike_recovery', onset
+ if changed:
+  drift_amt = tail_slope * max(1.0, ts[-1] - ts[-w_n])
+  step_cost, step_onset = fit.step()
+  rise_cost, rise_onset = fit.rise()
+  is_rise = (rise_cost is not None and step_cost is not None
+             and rise_cost < step_cost - 0.02 * step_cost
+             and tail_slope > 0.0012 and drift_amt > 0.06)
+  if is_rise:
+   onset, label = rise_onset, 'sustained_rise'
   else:
-   H=L;bh='step_stable'
-  if H is None:
-   H=0.5*(ts[k-1]+ts[k])
-  cn=min(range(ah),key=lambda j:abs(C[j]-H))
-  if ah-cn<7 or C[-1]-C[cn]<7:
-   return 'insufficient_data',None
-  return bh,H
- return 'no_change',None
-def b7(co,cb):
- d=bo.load(open(co))
- bh,H=a1(d['timestamps'],d['values'])
- bo.dump({'label':bh,'onset_time':H},open(cb,'w'))
-if __name__=='__main__':
- import sys,os,glob
- if len(sys.argv)>2:
-  b7(sys.argv[1],sys.argv[2])
+   onset, label = step_onset, 'step_stable'
+  if onset is None:
+   onset = (ts[k - 1] + ts[k]) * 0.5
+  near = min(range(na), key=lambda j: abs(ct[j] - onset))
+  if na - near < 7 or ct[-1] - ct[near] < 7:
+   return 'insufficient_data', None
+  return label, onset
+ return 'no_change', None
+
+def run_one(inp, outp):
+ with open(inp) as f:
+  d = json.load(f)
+ label, onset = classify(d['timestamps'], d['values'])
+ with open(outp, 'w') as f:
+  json.dump({'label': label, 'onset_time': onset}, f)
+
+if __name__ == '__main__':
+ import sys, os, glob
+ if len(sys.argv) > 2:
+  run_one(sys.argv[1], sys.argv[2])
  else:
-  cz=os.environ.get('MAKEFUN_INPUT_DIR','/input')
-  cp=os.environ.get('MAKEFUN_OUTPUT_DIR','/output')
-  os.makedirs(cp,exist_ok=True)
-  for cq in sorted(glob.glob(cz+'/*.in')):
-   b7(cq,cp+'/'+os.path.basename(cq)[:-3]+'.out')
+  in_dir = os.environ.get('MAKEFUN_INPUT_DIR', '/input')
+  out_dir = os.environ.get('MAKEFUN_OUTPUT_DIR', '/output')
+  os.makedirs(out_dir, exist_ok=True)
+  for path in sorted(glob.glob(in_dir + '/*.in')):
+   run_one(path, out_dir + '/' + os.path.basename(path)[:-3] + '.out')
